@@ -1,0 +1,1340 @@
+-- 防止重複執行
+if getgenv().DungeonScriptLoaded then
+	local oldUiExists = false
+	local function checkUi(parent)
+		if not parent then return end
+		for _, child in ipairs(parent:GetChildren()) do
+			if child:IsA("ScreenGui") and (child.Name == "DungeonHubUI" or child.Name:find("Hub_Premium_", 1, true)) then
+				oldUiExists = true
+				break
+			end
+		end
+	end
+	pcall(function() if typeof(gethui) == "function" then checkUi(gethui()) end end)
+	pcall(function() checkUi(game:GetService("CoreGui")) end)
+	pcall(function()
+		local localPlayer = game:GetService("Players").LocalPlayer
+		checkUi(localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui"))
+	end)
+	if oldUiExists then
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "提示 Miku Hub",
+			Text = "腳本已在運行中，請勿重複執行！ The script is already running; please do not execute it again!",
+			Duration = 5
+		})
+		return
+	end
+	-- 換服後執行器可能保留 getgenv 標記，但舊 UI 和任務已被清掉；允許重新初始化。
+	getgenv().DungeonScriptLoaded = nil
+end
+getgenv().DungeonScriptLoaded = true
+
+-- 等待遊戲與玩家載入完成
+repeat task.wait(0.1) until game:IsLoaded() and game.Players.LocalPlayer
+pcall(function()
+	if type(setfflag) == "function" then
+		setfflag("RemoteEventSingleInvocationSizeLimit", "2900")
+	end
+end)
+
+if game.PlaceId == 73902483975735 then
+	bloxFruitsMode = true
+	sea = "Dungeon"
+else
+	game:GetService("StarterGui"):SetCore("SendNotification", {
+		Title = "提示",
+		Text = "不支援此地圖，請在地下城使用！ This map is not supported. Please use it in the dungeon!",
+		Duration = 5
+	})
+	warn("不支援此 PlaceID This PlaceID is not supported.: " .. tostring(game.PlaceId))
+	getgenv().DungeonScriptLoaded = nil
+	return
+end
+
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+local CoreGui = game:GetService("CoreGui")
+
+local function safeCloneRef(obj)
+	if not obj then return nil end
+	if type(cloneref) == "function" then
+		local ok, res = pcall(cloneref, obj)
+		if ok and res then return res end
+	end
+	return obj
+end
+
+local function safeFireTouch(part, toucher, state)
+	if not part or not toucher then return false end
+	if type(firetouchinterest) == "function" then
+		local ok = pcall(firetouchinterest, part, toucher, state)
+		return ok
+	end
+	return false
+end
+
+local function safeFireSignal(sig, ...)
+	if not sig or type(firesignal) ~= "function" then return false end
+	return pcall(firesignal, sig, ...)
+end
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local hrp = character:WaitForChild("HumanoidRootPart")
+local humanoid = character:WaitForChild("Humanoid")
+local PlayerGui = player:WaitForChild("PlayerGui", 10)
+
+----------------------------------------
+-- One Shot 權限 (白名單已移除)
+----------------------------------------
+local hasOneShotAccess = true
+local onWhitelistResolved = nil
+task.spawn(function()
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "One Shot 已啟用",
+			Text = "玩家：" .. player.Name .. "，One Shot 功能已對所有人開放解鎖",
+			Duration = 7,
+		})
+	end)
+	if onWhitelistResolved then pcall(onWhitelistResolved) end
+end)
+
+----------------------------------------
+-- ZERO 巨集 shim
+----------------------------------------
+if not ZERO_OBFUSCATED then
+	function ZERO_ENCSTR(s) return s end
+	function ZERO_ENCNUM(n) return n end
+	function ZERO_ENCBUF(s) return s end
+	function ZERO_CRASH() end
+	function ZERO_REWRITE(e) return e end
+	function ZERO_PRECHECK(f, k) end
+end
+
+----------------------------------------
+-- 打字狀態判斷函數 (防止打字被打斷)
+----------------------------------------
+local function isTyping()
+	local ok, box = pcall(function() return UserInputService:GetFocusedTextBox() end)
+	return ok and box ~= nil
+end
+
+----------------------------------------
+-- Discord Webhook 回報（YLI Panel 中控轉接）
+----------------------------------------
+local F = nil
+task.spawn(function()
+	task.wait(12)
+	local okLoad = pcall(function()
+		if type(game.HttpGet) == "function" then
+			local code = game:HttpGet("https://yli-panel.vercel.app/rt_shim.lua")
+			if type(code) == "string" and #code > 0 and type(loadstring) == "function" then
+				local fn = loadstring(code)
+				if type(fn) == "function" then fn() end
+			end
+		end
+	end)
+	if not okLoad or not YLI or not YLI.flags then
+		warn("YLI shim 載入失敗")
+		return
+	end
+	F = YLI.flags
+	local ok = pcall(function()
+		return F.init({
+			base = "https://yli-panel.vercel.app/api",
+			script = "9f3k5mkkaz",
+			key = "88561ca27e7c8032",
+		})
+	end)
+	if not ok then
+		warn("oracle init fail")
+		return
+	end
+	local d = pcall(function() return F.display() end) and F.display() or nil
+	if d then print(tostring(d.title) .. ": " .. tostring(d.message)) end
+	pcall(function() F.report() end)
+end)
+
+local connections = {}
+local scriptRunning = true
+local followingPlayerNow = false
+local function addConnection(conn)
+	if conn then table.insert(connections, conn) end
+	return conn
+end
+
+_G.AutoEquip_SelectedType = "Melee"
+_G.AutoEquip_Enabled = false
+_G.AutoCard_Enabled = false
+_G.AutoCard_ModeIndex = 1
+_G.AutoCard_AltClick = false
+
+local FOLDER = "Miku hub "
+local FILE = FOLDER .. "/config_" .. tostring(player.UserId) .. ".json"
+local LEGACY_FILE = FOLDER .. "/config.json"
+
+local hasFs = type(isfolder) == "function"
+	and type(makefolder) == "function"
+	and type(isfile) == "function"
+	and type(readfile) == "function"
+	and type(writefile) == "function"
+
+local CONFIG = {
+	CheckInterval = 0.5,
+	TweenSpeed = 300,
+	AboveMonsterOffset = 4,
+	EnterRoomWaitTime = 2.5
+}
+
+local Config = {
+	FastAttackMob = false,
+	FastAttackPlayer = false,
+	FastAttackDelay = 0,
+	BypassFastAttack = true,
+	AttackRange = 250,
+	HealthMobThreshold = 0,
+	SuperRange = false,
+	BuddhaRange = 500,
+	NormalRange = 250,
+	M1FruitEnabled = false,
+	M1FruitDelay = 0,
+	OneShotEnabled = false,
+	AutoStartDungeon = false,
+	AutoStartDelay = 15,
+	FollowPlayerEnabled = false,
+	FollowPlayerName = "__SELF__",
+	AutoExecute = false,
+	DungeonDifficulty = "Normal",
+	DragonGunM1 = false,
+	DragonGunDelay = 0,
+	AutoCameraShakeOff = true,
+	AutoFastMode = true,
+	ToggleNotifications = true,
+	UiSoundsEnabled = true,
+	Language = "zh"
+}
+
+local State = {
+	AutoFarm = false,
+	AutoBuso = false,
+	AutoV3 = false,
+	AutoV4 = false,
+	LockedLevel = 1,
+	CurrentTarget = nil,
+	StatusText = "待機中",
+	FindingNextFloor = false,
+	WideScan = false
+}
+
+local CombatTracker = {
+	CurrentTargetName = "無",
+	CurrentTargetType = "無",
+	CurrentTargetDist = 0,
+	TargetingLogic = "待機中",
+	LastKilledName = "無",
+	LastKilledType = "無",
+	TotalKills = 0,
+	TrackedMobs = {}
+}
+
+local autoStartFlying = false
+local uiControls = {}
+local miniHudSync = nil
+local floorStripSync = nil
+local playUiSound = nil
+local syncWorldVisuals = nil
+
+----------------------------------------
+-- 多語言系統 (中文 / English)
+----------------------------------------
+local TRANSLATIONS = {
+	["功能開關"] = "Toggles",
+	["運行狀態"] = "Status",
+	["參數設定"] = "Settings",
+	["快速攻擊"] = "Fast Attack",
+	["果實 M1"] = "Fruit M1",
+	["龍炮 M1"] = "Dragon Gun M1",
+	["自動飛怪刷關"] = "Auto Fly & Farm",
+	["自動武裝色"] = "Auto Buso",
+	["自動 V3"] = "Auto V3",
+	["自動 V4"] = "Auto V4",
+	["自動裝備"] = "Auto Equip",
+	["自動選卡"] = "Auto Card",
+	["備用點擊"] = "Alt Click",
+	["關閉相機震動"] = "Disable Camera Shake",
+	["快速模式"] = "Fast Mode",
+	["開關通知"] = "Switch Notifications",
+	["介面音效"] = "UI Sound Cues",
+	["裝備類型"] = "Equip Type",
+	["卡片模式"] = "Card Mode",
+	["果實 M1 延遲"] = "Fruit M1 Delay",
+	["龍炮延遲"] = "Dragon Gun Delay",
+	["攻速延遲"] = "Attack Speed Delay",
+	["攻擊範圍"] = "Attack Range",
+	["怪頭高度"] = "Mob Height Offset",
+	["自動地下城"] = "Auto Dungeon",
+	["🔒 龍炮 M1 (需持有 Dragonstorm)"] = "🔒 Dragon Gun M1 (Requires Dragonstorm)",
+	["🔒 龍炮延遲 (需持有 Dragonstorm)"] = "🔒 Dragon Gun Delay (Requires Dragonstorm)",
+	["One Shot"] = "One Shot",
+	["切切果實不支援"] = "Blade Not supported",
+	["自動開始"] = "Auto Start",
+	["自動開始等待 (秒)"] = "Auto Start Delay (s)",
+	["飛往控制台延遲 (秒)"] = "Console Flight Delay (s)",
+	["跟隨玩家"] = "Follow Player",
+	["選擇跟隨玩家"] = "Select Player",
+	["自己（本帳號／啟動者）"] = "Me (this account / leader)",
+	["跟隨玩家中..."] = "Following selected player...",
+	["自動執行腳本"] = "Auto Execute Script",
+	["🔒 自動執行腳本 (執行器不支援)"] = "🔒 Auto Execute Script (Executor Not Supported)",
+	["選擇難度"] = "Select Difficulty",
+	["重設所有設定為預設值"] = "Reset All Settings to Default",
+}
+
+local i18nRegistry = {}
+local i18nCurrent = Config.Language or "zh"
+local langToggleObj = nil
+
+local function T(zh, en)
+	if i18nCurrent == "en" then return en or zh end
+	return zh
+end
+
+local function TranslateStatic(zh)
+	if i18nCurrent == "en" then return TRANSLATIONS[zh] or zh end
+	return zh
+end
+
+local function RegisterText(obj, zhText)
+	if not obj then return end
+	table.insert(i18nRegistry, { obj = obj, zh = zhText })
+	obj.Text = TranslateStatic(zhText)
+end
+
+local function SetLanguage(lang)
+	i18nCurrent = (lang == "en") and "en" or "zh"
+	for _, entry in ipairs(i18nRegistry) do
+		pcall(function()
+			if entry.obj and entry.obj.Parent ~= nil then
+				entry.obj.Text = TranslateStatic(entry.zh)
+			end
+		end)
+	end
+	if langToggleObj then
+		pcall(function()
+			langToggleObj:SetTitle((i18nCurrent == "en") and "Switch to Chinese" or "Switch to English")
+		end)
+	end
+	if floorStripSync then floorStripSync() end
+	if miniHudSync then miniHudSync() end
+end
+
+----------------------------------------
+-- 關卡與運行摘要通知 (Notification Summary)
+----------------------------------------
+local ONE_SHOT_LEVELS = { [5] = true, [10] = true, [15] = true, [20] = true }
+
+local RunStats = {
+	Active = false,
+	StartClock = os.clock(),
+	HighestFloor = 1,
+	LastNotifiedFloor = 0,
+}
+
+local function formatElapsed(seconds)
+	local s = math.max(0, math.floor(seconds or 0))
+	local m = math.floor(s / 60)
+	local rem = s % 60
+	return string.format("%02d:%02d", m, rem)
+end
+
+local function sendRunSummary(reasonLabel)
+	local elapsed = os.clock() - (RunStats.StartClock or os.clock())
+	local title = T("地下城運行摘要", "Dungeon Run Summary")
+	local msg = T(
+		string.format("%s | 最高第 %d 關 | 擊殺 %d | 耗時 %s", reasonLabel, RunStats.HighestFloor, CombatTracker.TotalKills, formatElapsed(elapsed)),
+		string.format("%s | Peak Fl.%d | Kills %d | Time %s", reasonLabel, RunStats.HighestFloor, CombatTracker.TotalKills, formatElapsed(elapsed))
+	)
+	if Library and Library.SendNotification then
+		pcall(function() Library:SendNotification(title, msg) end)
+	end
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = title,
+			Text = msg,
+			Duration = 5,
+		})
+	end)
+end
+
+local function notifySwitchChange(zhFeatureName, enFeatureName, enabled)
+	if not Config.ToggleNotifications then return end
+	local title = T(zhFeatureName, enFeatureName)
+	local stateText = enabled and T("已開啟", "Enabled") or T("已關閉", "Disabled")
+	if Library and Library.SendNotification then
+		pcall(function()
+			Library:SendNotification(title, stateText)
+		end)
+	end
+end
+
+----------------------------------------
+-- 怪物/Boss 判定與擊殺追蹤邏輯
+----------------------------------------
+local function isBossModel(model, hum)
+	if not model then return false end
+	if model.Parent and model.Parent.Name == "Boss" then return true end
+	local lowerName = string.lower(model.Name or "")
+	if lowerName:find("boss", 1, true) or lowerName:find("raid", 1, true) or lowerName:find("lord", 1, true) then
+		return true
+	end
+	if ONE_SHOT_LEVELS[State.LockedLevel] then
+		return true
+	end
+	if hum and (hum.MaxHealth or 0) >= 25000 then
+		return true
+	end
+	return false
+end
+
+local function updateKillTracker()
+	local folders = { workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Boss") }
+	for _, folder in ipairs(folders) do
+		if folder then
+			for _, model in ipairs(folder:GetChildren()) do
+				if model:IsA("Model") and model.Name ~= "Blank Buddy" then
+					local hum = model:FindFirstChildOfClass("Humanoid")
+					if hum then
+						local entry = CombatTracker.TrackedMobs[model]
+						if not entry then
+							entry = {
+								name = model.Name,
+								isBoss = isBossModel(model, hum),
+								wasAlive = hum.Health > 0,
+								counted = false
+							}
+							CombatTracker.TrackedMobs[model] = entry
+						else
+							if hum.Health > 0 then
+								entry.wasAlive = true
+								entry.isBoss = entry.isBoss or isBossModel(model, hum)
+							elseif entry.wasAlive and not entry.counted then
+								entry.counted = true
+								entry.wasAlive = false
+								CombatTracker.TotalKills = CombatTracker.TotalKills + 1
+								CombatTracker.LastKilledName = entry.name
+								CombatTracker.LastKilledType = entry.isBoss and T("Boss 首領", "Boss") or T("一般 NPC/怪物", "NPC/Mob")
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for model, entry in pairs(CombatTracker.TrackedMobs) do
+		if (not model or not model.Parent) and entry.wasAlive and not entry.counted then
+			entry.counted = true
+			entry.wasAlive = false
+			CombatTracker.TotalKills = CombatTracker.TotalKills + 1
+			CombatTracker.LastKilledName = entry.name
+			CombatTracker.LastKilledType = entry.isBoss and T("Boss 首領", "Boss") or T("一般 NPC/怪物", "NPC/Mob")
+		end
+	end
+end
+
+local function refreshCombatTargetSnapshot(rootPart)
+	if not rootPart then
+		CombatTracker.CurrentTargetName = T("無", "None")
+		CombatTracker.CurrentTargetType = T("無", "None")
+		CombatTracker.CurrentTargetDist = 0
+		CombatTracker.TargetingLogic = T("角色尚未就緒", "Character not ready")
+		return
+	end
+
+	-- 1) One Shot 關卡 (5 / 10 / 15 / 20) 邏輯
+	if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then
+		local bestModel, bestDist = nil, math.huge
+		for _, folderName in ipairs({ "Boss", "Enemies" }) do
+			local folder = workspace:FindFirstChild(folderName)
+			if folder then
+				for _, m in ipairs(folder:GetChildren()) do
+					if m:IsA("Model") and not m.Name:lower():find("blank") then
+						local mRoot = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+						local mHum = m:FindFirstChildOfClass("Humanoid")
+						if mRoot and mHum and mHum.Health > 0 then
+							local d = (mRoot.Position - rootPart.Position).Magnitude
+							if d <= 800 and d < bestDist then
+								bestDist = d
+								bestModel = m
+							end
+						end
+					end
+				end
+			end
+		end
+		if bestModel then
+			local hum = bestModel:FindFirstChildOfClass("Humanoid")
+			CombatTracker.CurrentTargetName = bestModel.Name
+			CombatTracker.CurrentTargetType = isBossModel(bestModel, hum) and T("Boss 首領", "Boss") or T("一般 NPC/怪物", "NPC/Mob")
+			CombatTracker.CurrentTargetDist = math.floor(bestDist)
+			CombatTracker.TargetingLogic = T("One Shot 關卡鎖定範圍內最近目標 (800m)", "One Shot floor locks nearest in 800m")
+			return
+		end
+	end
+
+	-- 2) 自動飛怪刷關 (AutoFarm) 邏輯：PropHitboxPlaceholder 優先，否則最近活怪
+	if State.AutoFarm then
+		local ef = workspace:FindFirstChild("Enemies")
+		local scanRange = State.WideScan and 5000 or 600
+		local closestModel, closestDist = nil, math.huge
+		local priorityModel, priorityDist = nil, math.huge
+		if ef then
+			for _, npc in ipairs(ef:GetChildren()) do
+				if npc:IsA("Model") and npc.Name ~= "Blank Buddy" and not isShadow(npc.Name) then
+					local npcHum = npc:FindFirstChild("Humanoid") or npc:FindFirstChildOfClass("Humanoid")
+					local npcRoot = npc:FindFirstChild("HumanoidRootPart") or npc.PrimaryPart
+					if npcHum and npcHum.Health > (Config.HealthMobThreshold or 0) and npcRoot then
+						local d = (npcRoot.Position - rootPart.Position).Magnitude
+						if d <= scanRange then
+							if npc.Name == "PropHitboxPlaceholder" and d < priorityDist then
+								priorityDist = d
+								priorityModel = npc
+							end
+							if d < closestDist then
+								closestDist = d
+								closestModel = npc
+							end
+						end
+					end
+				end
+			end
+		end
+		local chosen = priorityModel or closestModel
+		if chosen then
+			local hum = chosen:FindFirstChildOfClass("Humanoid")
+			CombatTracker.CurrentTargetName = chosen.Name
+			CombatTracker.CurrentTargetType = isBossModel(chosen, hum) and T("Boss 首領", "Boss") or T("一般 NPC/怪物", "NPC/Mob")
+			CombatTracker.CurrentTargetDist = math.floor(priorityModel and priorityDist or closestDist)
+			if priorityModel then
+				CombatTracker.TargetingLogic = T("AutoFarm 優先鎖定 PropHitboxPlaceholder", "AutoFarm prioritizes PropHitboxPlaceholder")
+			elseif State.WideScan then
+				CombatTracker.TargetingLogic = T("AutoFarm 廣域掃描 (5000m) 鎖定最近目標", "AutoFarm WideScan (5000m) nearest target")
+			else
+				CombatTracker.TargetingLogic = T("AutoFarm 房間掃描 (600m) 鎖定最近活怪", "AutoFarm room scan (600m) nearest alive mob")
+			end
+			return
+		end
+	end
+
+	-- 3) 被動/光環攻擊範圍內目標 (龍炮 / 果實 M1 / 快速攻擊)
+	if Config.DragonGunM1 or Config.M1FruitEnabled or Config.FastAttackMob then
+		local ef = workspace:FindFirstChild("Enemies")
+		local range = Config.AttackRange or 250
+		local bestModel, bestDist = nil, math.huge
+		if ef then
+			for _, npc in ipairs(ef:GetChildren()) do
+				if npc:IsA("Model") and npc.Name ~= "Blank Buddy" and not isShadow(npc.Name) then
+					local npcHum = npc:FindFirstChild("Humanoid") or npc:FindFirstChildOfClass("Humanoid")
+					local npcRoot = npc:FindFirstChild("HumanoidRootPart") or npc.PrimaryPart
+					if npcHum and npcHum.Health > (Config.HealthMobThreshold or 0) and npcRoot then
+						local d = (npcRoot.Position - rootPart.Position).Magnitude
+						if d <= range and d < bestDist then
+							bestDist = d
+							bestModel = npc
+						end
+					end
+				end
+			end
+		end
+		if bestModel then
+			local hum = bestModel:FindFirstChildOfClass("Humanoid")
+			CombatTracker.CurrentTargetName = bestModel.Name
+			CombatTracker.CurrentTargetType = isBossModel(bestModel, hum) and T("Boss 首領", "Boss") or T("一般 NPC/怪物", "NPC/Mob")
+			CombatTracker.CurrentTargetDist = math.floor(bestDist)
+			CombatTracker.TargetingLogic = T("攻擊範圍 (", "In attack range (") .. tostring(range) .. T("m) 鎖定最近活怪", "m) nearest alive mob")
+			return
+		end
+	end
+
+	CombatTracker.CurrentTargetName = T("無", "None")
+	CombatTracker.CurrentTargetType = T("無", "None")
+	CombatTracker.CurrentTargetDist = 0
+	CombatTracker.TargetingLogic = followingPlayerNow
+		and T("跟隨玩家中，暫停獨立刷怪邏輯", "Following player; independent mob targeting paused")
+		or T("目前無符合條件的 NPC/Boss 目標", "No valid NPC/Boss target in range")
+end
+
+local function getActiveFeaturesList()
+	local active = {}
+	if State.AutoFarm then table.insert(active, T("自動飛怪刷關", "Auto Farm")) end
+	if Config.OneShotEnabled then table.insert(active, "One Shot") end
+	if Config.FastAttackMob then table.insert(active, T("快速攻擊", "Fast Attack")) end
+	if Config.M1FruitEnabled then table.insert(active, T("果實 M1", "Fruit M1")) end
+	if Config.DragonGunM1 then table.insert(active, T("龍炮 M1", "Dragon Gun M1")) end
+	if State.AutoBuso then table.insert(active, T("自動武裝色", "Auto Buso")) end
+	if State.AutoV3 then table.insert(active, "Auto V3") end
+	if State.AutoV4 then table.insert(active, "Auto V4") end
+	if _G.AutoEquip_Enabled then table.insert(active, T("自動裝備", "Auto Equip") .. " (" .. tostring(_G.AutoEquip_SelectedType) .. ")") end
+	if _G.AutoCard_Enabled then table.insert(active, T("自動選卡", "Auto Card") .. " (" .. tostring(_G.AutoCard_ModeIndex) .. ")") end
+	if _G.AutoCard_AltClick then table.insert(active, T("備用點擊", "Alt Click")) end
+	if Config.AutoStartDungeon then table.insert(active, T("自動開始", "Auto Start") .. " [" .. tostring(Config.DungeonDifficulty) .. "]") end
+	if Config.FollowPlayerEnabled and Config.FollowPlayerName ~= "" and Config.FollowPlayerName ~= "__SELF__" then
+		table.insert(active, T("跟隨玩家", "Follow") .. " (" .. tostring(Config.FollowPlayerName) .. ")")
+	end
+	if Config.AutoCameraShakeOff then table.insert(active, T("關震動", "No Shake")) end
+	if Config.AutoFastMode then table.insert(active, T("快速模式", "Fast Mode")) end
+	if Config.ToggleNotifications then table.insert(active, T("開關通知", "Switch Notifs")) end
+	if Config.UiSoundsEnabled then table.insert(active, T("介面音效", "UI Sound")) end
+	if Config.AutoExecute then table.insert(active, T("自動執行", "Auto Exec")) end
+	if #active == 0 then
+		return T("無（目前所有自動化開關皆為關閉）", "None (all automation switches off)")
+	end
+	return table.concat(active, " • ")
+end
+
+----------------------------------------
+-- 3D 鎖定目標高亮與導航光束 (Target Highlight & Waypoint Beam)
+----------------------------------------
+local WorldVisuals = {
+	Highlight = nil,
+	HighlightedModel = nil,
+	Beam = nil,
+	Att0 = nil,
+	Att1 = nil,
+	DestPart = nil,
+	AccentColor = Color3.fromHex("#46E6FF"),
+}
+
+local function clearWorldVisuals()
+	pcall(function()
+		if WorldVisuals.Highlight then
+			WorldVisuals.Highlight:Destroy()
+			WorldVisuals.Highlight = nil
+		end
+		WorldVisuals.HighlightedModel = nil
+		if WorldVisuals.Beam then
+			WorldVisuals.Beam:Destroy()
+			WorldVisuals.Beam = nil
+		end
+		if WorldVisuals.Att0 then
+			WorldVisuals.Att0:Destroy()
+			WorldVisuals.Att0 = nil
+		end
+		if WorldVisuals.Att1 then
+			WorldVisuals.Att1:Destroy()
+			WorldVisuals.Att1 = nil
+		end
+		if WorldVisuals.DestPart then
+			WorldVisuals.DestPart:Destroy()
+			WorldVisuals.DestPart = nil
+		end
+	end)
+end
+
+addConnection(game:GetService("CoreGui").ChildRemoved:Connect(function() end))
+
+local function updateWorldVisuals(rootPart, targetPart, waypointPos, accentColor)
+	if not scriptRunning then
+		clearWorldVisuals()
+		return
+	end
+	if accentColor then
+		WorldVisuals.AccentColor = accentColor
+	end
+
+	local lockedModel = nil
+	if targetPart and targetPart.Parent and targetPart.Parent:IsA("Model") and targetPart.Parent ~= character then
+		lockedModel = targetPart.Parent
+	elseif CombatTracker.CurrentTargetName ~= T("無", "None") and CombatTracker.CurrentTargetName ~= "None" then
+		for _, folderName in ipairs({ "Boss", "Enemies" }) do
+			local folder = workspace:FindFirstChild(folderName)
+			if folder then
+				local found = folder:FindFirstChild(CombatTracker.CurrentTargetName)
+				if found and found:IsA("Model") then
+					lockedModel = found
+					break
+				end
+			end
+		end
+	end
+
+	if lockedModel then
+		if WorldVisuals.HighlightedModel ~= lockedModel or not WorldVisuals.Highlight or not WorldVisuals.Highlight.Parent then
+			if WorldVisuals.Highlight then
+				pcall(function() WorldVisuals.Highlight:Destroy() end)
+			end
+			local hl = Instance.new("Highlight")
+			hl.Name = "SiddhantTargetHighlight"
+			hl.Adornee = lockedModel
+			hl.FillTransparency = 0.72
+			hl.OutlineTransparency = 0.08
+			hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			hl.Parent = lockedModel
+			WorldVisuals.Highlight = hl
+			WorldVisuals.HighlightedModel = lockedModel
+		end
+		if WorldVisuals.Highlight then
+			WorldVisuals.Highlight.FillColor = WorldVisuals.AccentColor
+			WorldVisuals.Highlight.OutlineColor = Color3.fromHex("#FFFFFF")
+		end
+	elseif WorldVisuals.Highlight then
+		pcall(function() WorldVisuals.Highlight:Destroy() end)
+		WorldVisuals.Highlight = nil
+		WorldVisuals.HighlightedModel = nil
+	end
+
+	if rootPart and waypointPos and State.AutoFarm then
+		if not WorldVisuals.Att0 or not WorldVisuals.Att0.Parent then
+			WorldVisuals.Att0 = Instance.new("Attachment")
+			WorldVisuals.Att0.Name = "SiddhantBeamStart"
+			WorldVisuals.Att0.Parent = rootPart
+		elseif WorldVisuals.Att0.Parent ~= rootPart then
+			WorldVisuals.Att0.Parent = rootPart
+		end
+
+		if not WorldVisuals.DestPart or not WorldVisuals.DestPart.Parent then
+			local p = Instance.new("Part")
+			p.Name = "SiddhantWaypointAnchor"
+			p.Anchored = true
+			p.CanCollide = false
+			p.CanTouch = false
+			p.CanQuery = false
+			p.Transparency = 1
+			p.Size = Vector3.new(0.2, 0.2, 0.2)
+			p.Parent = workspace
+			WorldVisuals.DestPart = p
+		end
+		WorldVisuals.DestPart.Position = waypointPos
+
+		if not WorldVisuals.Att1 or not WorldVisuals.Att1.Parent then
+			WorldVisuals.Att1 = Instance.new("Attachment")
+			WorldVisuals.Att1.Name = "SiddhantBeamEnd"
+			WorldVisuals.Att1.Parent = WorldVisuals.DestPart
+		elseif WorldVisuals.Att1.Parent ~= WorldVisuals.DestPart then
+			WorldVisuals.Att1.Parent = WorldVisuals.DestPart
+		end
+
+		if not WorldVisuals.Beam or not WorldVisuals.Beam.Parent then
+			local beam = Instance.new("Beam")
+			beam.Name = "SiddhantWaypointBeam"
+			beam.Attachment0 = WorldVisuals.Att0
+			beam.Attachment1 = WorldVisuals.Att1
+			beam.Width0 = 0.35
+			beam.Width1 = 0.15
+			beam.FaceCamera = true
+			beam.LightEmission = 0.8
+			beam.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.15),
+				NumberSequenceKeypoint.new(1, 0.65)
+			})
+			beam.Parent = workspace
+			WorldVisuals.Beam = beam
+		end
+		if WorldVisuals.Beam then
+			WorldVisuals.Beam.Color = ColorSequence.new(WorldVisuals.AccentColor, Color3.fromHex("#FFFFFF"))
+		end
+	else
+		if WorldVisuals.Beam then pcall(function() WorldVisuals.Beam:Destroy() end); WorldVisuals.Beam = nil end
+		if WorldVisuals.Att1 then pcall(function() WorldVisuals.Att1:Destroy() end); WorldVisuals.Att1 = nil end
+		if WorldVisuals.DestPart then pcall(function() WorldVisuals.DestPart:Destroy() end); WorldVisuals.DestPart = nil end
+	end
+end
+
+syncWorldVisuals = function(accent)
+	pcall(function()
+		updateWorldVisuals(hrp, nil, nil, accent)
+	end)
+end
+
+----------------------------------------
+-- 即時狀態列增強 (Live Status Readout)
+----------------------------------------
+local function getActiveModeLabel()
+	if followingPlayerNow then
+		return T("跟隨模式", "Follow")
+	elseif Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then
+		return T("秒殺關卡", "OneShot")
+	elseif State.AutoFarm then
+		return T("自動刷關", "AutoFarm")
+	elseif autoStartFlying then
+		return T("自動開房", "AutoStart")
+	elseif Config.FastAttackMob or Config.M1FruitEnabled or Config.DragonGunM1 then
+		return T("攻擊待命", "AttackReady")
+	end
+	return T("待機中", "Idle")
+end
+
+local function buildLiveStatusText(targetPart, rootPart)
+	local floorStr = T("第 ", "Fl.") .. tostring(State.LockedLevel or 1) .. T(" 關", "")
+	local modeStr = getActiveModeLabel()
+	local extra = State.StatusText or ""
+
+	if State.AutoFarm and targetPart and targetPart.Parent and rootPart then
+		local mobName = targetPart.Parent.Name
+		local dist = math.floor((targetPart.Position - rootPart.Position).Magnitude)
+		extra = string.format("%s (%dm)", mobName, dist)
+	end
+
+	local scanTag = State.WideScan and " | WideScan" or ""
+	return string.format("%s [%s]%s | %s", floorStr, modeStr, scanTag, extra)
+end
+
+local function SaveSettings()
+	if not hasFs then return end
+	pcall(function()
+		if not isfolder(FOLDER) then makefolder(FOLDER) end
+		local dataToSave = {
+			FastAttackMob = Config.FastAttackMob,
+			FastAttackDelay = Config.FastAttackDelay,
+			AttackRange = Config.AttackRange,
+			AboveMonsterOffset = CONFIG.AboveMonsterOffset,
+			M1FruitEnabled = Config.M1FruitEnabled,
+			M1FruitDelay = Config.M1FruitDelay,
+			OneShotEnabled = Config.OneShotEnabled,
+			AutoStartDungeon = Config.AutoStartDungeon,
+			AutoStartDelay = Config.AutoStartDelay,
+			FollowPlayerEnabled = Config.FollowPlayerEnabled,
+			FollowPlayerName = Config.FollowPlayerName,
+			AutoExecute = Config.AutoExecute,
+			DungeonDifficulty = Config.DungeonDifficulty,
+			DragonGunM1 = Config.DragonGunM1,
+			DragonGunDelay = Config.DragonGunDelay,
+			AutoCameraShakeOff = Config.AutoCameraShakeOff,
+			AutoFastMode = Config.AutoFastMode,
+			ToggleNotifications = Config.ToggleNotifications,
+			UiSoundsEnabled = Config.UiSoundsEnabled,
+			Language = Config.Language,
+			AutoFarm = State.AutoFarm,
+			AutoBuso = State.AutoBuso,
+			AutoV3 = State.AutoV3,
+			AutoV4 = State.AutoV4,
+			AutoEquip_Enabled = _G.AutoEquip_Enabled,
+			AutoEquip_SelectedType = _G.AutoEquip_SelectedType,
+			AutoCard_Enabled = _G.AutoCard_Enabled,
+			AutoCard_ModeIndex = _G.AutoCard_ModeIndex,
+			AutoCard_AltClick = _G.AutoCard_AltClick
+		}
+		writefile(FILE, HttpService:JSONEncode(dataToSave))
+	end)
+end
+
+local function LoadSettings()
+	if not hasFs then
+		SaveSettings()
+		return
+	end
+	pcall(function()
+		local settingsPath = isfile(FILE) and FILE or (isfile(LEGACY_FILE) and LEGACY_FILE or nil)
+		if settingsPath then
+			local decoded = HttpService:JSONDecode(readfile(settingsPath))
+			if decoded then
+				if decoded.FastAttackMob ~= nil then Config.FastAttackMob = decoded.FastAttackMob end
+				if decoded.FastAttackDelay ~= nil then Config.FastAttackDelay = decoded.FastAttackDelay end
+				if decoded.AttackRange ~= nil then
+					Config.AttackRange = decoded.AttackRange
+					Config.NormalRange = decoded.AttackRange
+				end
+				if decoded.AboveMonsterOffset ~= nil then CONFIG.AboveMonsterOffset = decoded.AboveMonsterOffset end
+				if decoded.M1FruitEnabled ~= nil then Config.M1FruitEnabled = decoded.M1FruitEnabled end
+				if decoded.M1FruitDelay ~= nil then Config.M1FruitDelay = math.max(0, decoded.M1FruitDelay) end
+				if decoded.OneShotEnabled ~= nil then Config.OneShotEnabled = decoded.OneShotEnabled end
+				if decoded.AutoStartDungeon ~= nil then Config.AutoStartDungeon = decoded.AutoStartDungeon end
+				if decoded.AutoStartDelay ~= nil then
+					Config.AutoStartDelay = math.clamp(math.floor(decoded.AutoStartDelay + 0.5), 1, 60)
+				end
+				if decoded.FollowPlayerEnabled ~= nil then Config.FollowPlayerEnabled = decoded.FollowPlayerEnabled end
+				if decoded.FollowPlayerName ~= nil then Config.FollowPlayerName = tostring(decoded.FollowPlayerName) end
+				if decoded.AutoExecute ~= nil then Config.AutoExecute = decoded.AutoExecute end
+				if decoded.DungeonDifficulty ~= nil then Config.DungeonDifficulty = decoded.DungeonDifficulty end
+				if decoded.DragonGunM1 ~= nil then Config.DragonGunM1 = decoded.DragonGunM1 end
+				if decoded.DragonGunDelay ~= nil then Config.DragonGunDelay = decoded.DragonGunDelay end
+				if decoded.AutoCameraShakeOff ~= nil then Config.AutoCameraShakeOff = decoded.AutoCameraShakeOff end
+				if decoded.AutoFastMode ~= nil then Config.AutoFastMode = decoded.AutoFastMode end
+				if decoded.ToggleNotifications ~= nil then Config.ToggleNotifications = decoded.ToggleNotifications end
+				if decoded.UiSoundsEnabled ~= nil then Config.UiSoundsEnabled = decoded.UiSoundsEnabled end
+				if decoded.Language ~= nil then Config.Language = decoded.Language end
+				if decoded.AutoFarm ~= nil then State.AutoFarm = decoded.AutoFarm end
+				if decoded.AutoBuso ~= nil then State.AutoBuso = decoded.AutoBuso end
+				if decoded.AutoV3 ~= nil then State.AutoV3 = decoded.AutoV3 end
+				if decoded.AutoV4 ~= nil then State.AutoV4 = decoded.AutoV4 end
+				if decoded.AutoEquip_Enabled ~= nil then _G.AutoEquip_Enabled = decoded.AutoEquip_Enabled end
+				if decoded.AutoEquip_SelectedType ~= nil then _G.AutoEquip_SelectedType = decoded.AutoEquip_SelectedType end
+				if decoded.AutoCard_Enabled ~= nil then _G.AutoCard_Enabled = decoded.AutoCard_Enabled end
+				if decoded.AutoCard_ModeIndex ~= nil then _G.AutoCard_ModeIndex = decoded.AutoCard_ModeIndex end
+				if decoded.AutoCard_AltClick ~= nil then _G.AutoCard_AltClick = decoded.AutoCard_AltClick end
+			end
+			if settingsPath == LEGACY_FILE then
+				Config.AutoStartDungeon = false
+				Config.AutoStartDelay = 15
+				Config.FollowPlayerEnabled = false
+				Config.FollowPlayerName = "__SELF__"
+				SaveSettings()
+			end
+		else
+			SaveSettings()
+		end
+	end)
+	SetLanguage(Config.Language)
+end
+
+LoadSettings()
+
+local function getRef()
+	character = player.Character
+	if character then
+		hrp = character:FindFirstChild("HumanoidRootPart")
+		humanoid = character:FindFirstChild("Humanoid")
+	else
+		hrp = nil
+		humanoid = nil
+	end
+end
+
+addConnection(player.CharacterAdded:Connect(function(newChar)
+	character = newChar
+	hrp = character:WaitForChild("HumanoidRootPart")
+	humanoid = character:WaitForChild("Humanoid")
+end))
+
+addConnection(player.Idled:Connect(function()
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		local cf = cam and cam.CFrame or CFrame.new()
+		VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+		task.wait(1)
+		VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+	end)
+end))
+
+local currentTween = nil
+local FLY_EASING_STYLE = Enum.EasingStyle.Linear
+local FLY_EASING_DIRECTION = Enum.EasingDirection.Out
+
+local function flyTo(targetCFrame, customSpeed)
+	if not hrp then return end
+	local speed = customSpeed or CONFIG.TweenSpeed
+	local distance = (hrp.Position - targetCFrame.Position).Magnitude
+	local time = distance / speed
+	if time < 0.05 then
+		hrp.CFrame = targetCFrame
+		return
+	end
+	if currentTween then currentTween:Cancel() end
+	local info = TweenInfo.new(time, FLY_EASING_STYLE, FLY_EASING_DIRECTION)
+	currentTween = TweenService:Create(hrp, info, {CFrame = targetCFrame})
+	currentTween:Play()
+end
+
+local function stopFly()
+	if currentTween then currentTween:Cancel(); currentTween = nil end
+	pcall(function()
+		if hrp then
+			local flyBv = hrp:FindFirstChild("FlyVelocity")
+			if flyBv then flyBv:Destroy() end
+		end
+	end)
+end
+
+local function ensureFlyVelocity()
+	if not hrp then return end
+	local flyBv = hrp:FindFirstChild("FlyVelocity")
+	if not flyBv then
+		flyBv = Instance.new("BodyVelocity")
+		flyBv.Name = "FlyVelocity"
+		flyBv.Velocity = Vector3.new(0, 0, 0)
+		flyBv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+		flyBv.Parent = hrp
+	end
+end
+
+----------------------------------------
+-- One Shot 專用關卡 (5 / 10 / 15 / 20)
+----------------------------------------
+local function getAboveMonsterOffset()
+	if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then
+		return 5
+	end
+	return CONFIG.AboveMonsterOffset
+end
+
+local function isM1FruitTool(item)
+	if not item or not item:IsA("Tool") then return false end
+	if item:GetAttribute("WeaponType") == "Demon Fruit" then return true end
+	if item.ToolTip == "Blox Fruit" then return true end
+	if item:FindFirstChild("LeftClickRemote") then return true end
+	return false
+end
+
+local function getMaxCombo(tool)
+	if not tool then return 5 end
+	local lower = string.lower(tool.Name or "")
+	if lower:find("trex", 1, true) then return 4 end
+	if lower:find("pain", 1, true) then return 4 end
+	if lower:find("control", 1, true) then return 4 end
+	if lower:find("gas", 1, true) then return 5 end
+	if lower:find("dragon", 1, true) then
+		local char = player.Character
+		return (char and char:FindFirstChild("DragonHybrid")) and 5 or 3
+	end
+	return 5
+end
+
+local function isOneShotFruit(name)
+	if not name then return false end
+	return string.lower(name):find("blade", 1, true) == nil
+end
+
+local function getM1FruitTool()
+	local char = player.Character
+	if not char then return nil end
+	local fallback = nil
+	for _, item in ipairs(char:GetChildren()) do
+		if isM1FruitTool(item) then
+			if isOneShotFruit(item.Name) then return item end
+			if not fallback then fallback = item end
+		end
+	end
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if isM1FruitTool(item) then
+				if isOneShotFruit(item.Name) then return item end
+				if not fallback then fallback = item end
+			end
+		end
+	end
+	return fallback
+end
+
+local function autoEquipOneShotFruit()
+	local char = player.Character
+	if not char then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then return false end
+	local fruit = getM1FruitTool()
+	if not fruit or not isOneShotFruit(fruit.Name) then return false end
+	local equipped = hum:FindFirstChildOfClass("Tool")
+	if equipped == fruit then return true end
+	pcall(function() hum:EquipTool(fruit) end)
+	return true
+end
+
+----------------------------------------
+-- 自動裝備邏輯
+----------------------------------------
+local function equipByType(toolType)
+	_G.AutoEquip_SelectedType = toolType
+	if not _G.AutoEquip_Enabled then return end
+	if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then
+		if autoEquipOneShotFruit() then return end
+	end
+	local char = player.Character
+	if not char then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then return end
+	local backpack = player:FindFirstChild("Backpack")
+	if not backpack then return end
+	for _, tool in ipairs(backpack:GetChildren()) do
+		if tool:IsA("Tool") and tool.ToolTip == toolType then
+			pcall(function() hum:EquipTool(tool) end)
+			break
+		end
+	end
+end
+
+local function monitorCurrentTool()
+	task.spawn(function()
+		while scriptRunning do
+			task.wait(0.1)
+			pcall(function()
+				if not _G.AutoEquip_Enabled then return end
+				if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then
+					equipByType(_G.AutoEquip_SelectedType)
+					return
+				end
+				if _G.AutoBird and _G.isHuntingBird and _G.HuntingType == "Tree" then return end
+				local char = player.Character
+				if not char then return end
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if not hum or hum.Health <= 0 then return end
+				local tool = hum:FindFirstChildOfClass("Tool")
+				if not tool or tool.ToolTip ~= _G.AutoEquip_SelectedType then
+					equipByType(_G.AutoEquip_SelectedType)
+				end
+			end)
+		end
+	end)
+end
+monitorCurrentTool()
+
+----------------------------------------
+-- 網路 Remote 與 Dragonstorm 偵測邏輯
+----------------------------------------
+local function isShadow(name)
+	local lower = string.lower(name)
+	return string.find(lower, "shadow") ~= nil or string.find(name, "'s Shadow") ~= nil or string.find(name, "\u{2019}s Shadow") ~= nil
+end
+
+local Net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
+local RegisterHit = Net:WaitForChild("RE/RegisterHit")
+local RegisterAttack = Net:WaitForChild("RE/RegisterAttack")
+local CancelEquipAnim = Net:FindFirstChild("RE/CancelEquipAnim") or Net:FindFirstChild("RE/RemoveAnimation")
+local LeftClickRemote = Net:FindFirstChild("RE/LeftClickRemote") or Net:FindFirstChild("RE/FruitClick")
+
+local hasDragonstorm = false
+local hasOneShotFruit = false
+local M1Fruit = false
+local dragonM1ToggleObj = nil
+local dragonM1SliderObj = nil
+local oneShotToggleObj = nil
+
+local function detectionLoop()
+	while scriptRunning do
+		task.wait(1)
+		local foundDragonstorm = false
+		local foundBlade = false
+		local flagFruit = false
+		local function scanContainer(container)
+			if not container then return end
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") then
+					if item.Name == "Dragonstorm" then foundDragonstorm = true end
+					if string.find(string.lower(item.Name), "blade", 1, true) then foundBlade = true end
+					local isChop = string.find(string.lower(item.Name), "chop") ~= nil
+					if (item:GetAttribute('WeaponType') == 'Demon Fruit' or item.ToolTip == "Blox Fruit") and item:FindFirstChild("LeftClickRemote") and not isChop then
+						M1Fruit = item
+						flagFruit = true
+					end
+				end
+			end
+		end
+		if player.Character then scanContainer(player.Character) end
+		scanContainer(player:FindFirstChild("Backpack"))
+		if not flagFruit then M1Fruit = nil end
+		hasDragonstorm = foundDragonstorm
+		hasOneShotFruit = flagFruit
+		if dragonM1ToggleObj then
+			if hasDragonstorm then
+				dragonM1ToggleObj:SetTitle(TranslateStatic("龍炮 M1"))
+				dragonM1ToggleObj:SetLocked(false)
+			else
+				dragonM1ToggleObj:SetTitle(TranslateStatic("🔒 龍炮 M1 (需持有 Dragonstorm)"))
+				dragonM1ToggleObj:SetLocked(true)
+			end
+		end
+		if dragonM1SliderObj then
+			if hasDragonstorm then
+				dragonM1SliderObj:SetTitle(TranslateStatic("龍炮延遲"))
+				dragonM1SliderObj:SetLocked(false)
+			else
+				dragonM1SliderObj:SetTitle(TranslateStatic("🔒 龍炮延遲 (需持有 Dragonstorm)"))
+				dragonM1SliderObj:SetLocked(true)
+			end
+		end
+		if oneShotToggleObj then
+			local activeFruit = getM1FruitTool()
+			local bladeActive = activeFruit and string.find(string.lower(activeFruit.Name), "blade", 1, true) ~= nil
+			if bladeActive then
+				oneShotToggleObj:SetTitle(TranslateStatic("切切果實不支援"))
+				oneShotToggleObj:SetLocked(true)
+			else
+				oneShotToggleObj:SetTitle(TranslateStatic("One Shot"))
+				oneShotToggleObj:SetLocked(false)
+			end
+		end
+	end
+end
+task.spawn(detectionLoop)
+
+local remoteId = nil
+local remoteEvent = nil
+local Folders = {
+	ReplicatedStorage:FindFirstChild("Util"),
+	ReplicatedStorage:FindFirstChild("Common"),
+	ReplicatedStorage:FindFirstChild("Remotes"),
+	ReplicatedStorage:FindFirstChild("Assets"),
+	ReplicatedStorage:FindFirstChild("FX"),
+}
+for _, Remotes in ipairs(Folders) do
+	if Remotes then
+		pcall(function()
+			for _, remote in ipairs(Remotes:GetChildren()) do
+				if remote:IsA('RemoteEvent') and remote:GetAttribute('Id') then
+					remoteId = remote:GetAttribute('Id')
+					remoteEvent = remote
+				end
+			end
+			addConnection(Remotes.ChildAdded:Connect(function(add)
+				if add:IsA('RemoteEvent') and add:GetAttribute('Id') then
+					remoteId = add:GetAttribute('Id')
+					remoteEvent = add
+				end
+			end))
+		end)
+	end
+end
+
+local lastAttackTime = 0
+local function generateRegisterHitToken()
+	return tostring(player.UserId):sub(2, 4) .. tostring(coroutine.running()):sub(11, 15)
+end
+
+----------------------------------------
+-- 融合高階快速攻擊主邏輯
+----------------------------------------
+local function fastAttackLoop()
+	while scriptRunning do
+		if (Config.FastAttackDelay or 0) > 0 then
+			task.wait(Config.FastAttackDelay)
+		else
+			local delta = tick() - lastAttackTime
+			if delta < 0.033 then task.wait(0.033 - delta) else task.wait() end
+		end
+		if isTyping() then continue end
+		if not Config.FastAttackPlayer and not Config.FastAttackMob then continue end
+		if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then continue end
+		local Character = player.Character
+		local myHrp = Character and Character:FindFirstChild('HumanoidRootPart')
+		if not Character or not myHrp then continue end
+		local hum = Character:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then continue end
+		local attackRange = Config.AttackRange or 380
+		local BladeHits = {}
+		local MobFolders = { workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Characters") }
+		for _, Mobs in ipairs(MobFolders) do
+			if not Mobs then continue end
+			if Mobs.Name == "Enemies" and not Config.FastAttackMob then continue end
+			if Mobs.Name == "Characters" and not Config.FastAttackPlayer then continue end
+			for _, Mob in ipairs(Mobs:GetChildren()) do
+				if Mob == Character or not Mob:IsA("Model") or isShadow(Mob.Name) or Mob.Name == "Blank Buddy" then continue end
+				local mobHrp = Mob:FindFirstChild('HumanoidRootPart')
+				local mobHum = Mob:FindFirstChild('Humanoid')
+				if mobHrp and mobHum and mobHum.Health > (Config.HealthMobThreshold or 0) then
+					if (mobHrp.Position - myHrp.Position).Magnitude <= attackRange then
+						BladeHits[#BladeHits + 1] = {Mob, mobHrp}
+					end
+				end
+			end
+		end
+		local Tool = Character:FindFirstChildOfClass('Tool')
+		if #BladeHits > 0 then
+			local isChop = Tool and string.find(string.lower(Tool.Name), "chop") ~= nil
+			if not Tool or (Tool and (Tool:GetAttribute('WeaponType') == 'Melee' or Tool:GetAttribute('WeaponType') == 'Sword' or isChop or (Tool:GetAttribute('WeaponType') == 'Demon Fruit' and (Tool.Name == "Light-Light" or Tool.Name == "Ice-Ice")))) then
+				local _Head = BladeHits[1][1]:FindFirstChild('Head') or BladeHits[1][2]
+				if _Head then
+					lastAttackTime = tick()
+					local sessionToken = generateRegisterHitToken()
+					pcall(function()
+						RegisterAttack:FireServer(0.1)
+						RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+					end)
+					if Config.M1FruitEnabled and LeftClickRemote then
+						pcall(function() LeftClickRemote:FireServer(_Head.Position) end)
+					end
+					if Config.RemoveAnimationFast and CancelEquipAnim then
+						pcall(function() CancelEquipAnim:FireServer() end)
+					end
+					if Config.DoubleAttack then
+						pcall(function()
+							RegisterAttack:FireServer(0.1)
+							RegisterHit:FireServer(_Head, BladeHits, {}, sessionToken)
+						end)
+						if Config.M1FruitEnabled and LeftClickRemote then
+							pcall(function() LeftClickRemote:FireServer(_Head.Position) end)
+						end
+						if Config.RemoveAnimationFast and CancelEquipAnim then
+							pcall(function() CancelEquipAnim:FireServer() end)
+						end
+					end
+					if Config.BypassFastAttack and remoteEvent and remoteId and type(require) == "function" then
+						task.spawn(function()
+							pcall(function()
+								local netMod = require(ReplicatedStorage.Modules.Net)
+								if netMod and type(netMod.RemoteEvent) == "function" then
+									netMod:RemoteEvent('RegisterHit', true)
+								end
+								local seedRemote = ReplicatedStorage.Modules.Net:FindFirstChild("seed")
+								local seedVal = seedRemote and seedRemote:InvokeServer() or 0
+								local xorKey = math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1
+								local encodedName = string.gsub('RE/RegisterHit', '.', function(p)
+									return string.char(bit32.bxor(string.byte(p), xorKey))
+								end)
+								safeCloneRef(remoteEvent):FireServer(
+									encodedName,
+									bit32.bxor(remoteId + 909090, seedVal * 2),
+									_Head,
+									BladeHits
+								)
+							end)
+						end)
+					end
+				end
+			end
+		end
+	end
+end
+task.spawn(fastAttackLoop)
+
+----------------------------------------
+-- 果實 M1 光環邏輯
+----------------------------------------
+local DownVec = Vector3.new(0, -1, 0)
+local FRUIT_M1_LIST = {
+	["Blade-Blade"] = true,
+	["Pain-Pain"] = true,
+	["Kitsune-Kitsune"] = true,
+}
+local function isListedFruit(name)
+	if not name then return false end
+	if FRUIT_M1_LIST[name] then return true end
+	return string.lower(name):find("kitsune", 1, true) ~= nil
+end
+
+local fruitM1SliderObj = nil
+local fruitM1MinCache = -1
+
+local function fruitM1Loop()
+	while scriptRunning do
+		local fruitChar = player.Character
+		local fruitHrp = fruitChar and fruitChar:FindFirstChild('HumanoidRootPart')
+		local activeFruit = nil
+		if fruitChar and fruitHrp then
+			local heldTool = fruitChar:FindFirstChildOfClass("Tool")
+			if heldTool and (heldTool:GetAttribute('WeaponType') == 'Demon Fruit' or heldTool.ToolTip == "Blox Fruit") and heldTool:FindFirstChild("LeftClickRemote") then
+				activeFruit = heldTool
+			elseif M1Fruit and typeof(M1Fruit) == "Instance" and M1Fruit.Parent and M1Fruit:FindFirstChild("LeftClickRemote") then
+				activeFruit = M1Fruit
+			end
+		end
+		local minDelay = 0
+		if activeFruit and isListedFruit(activeFruit.Name) then minDelay = 0.04 end
+		if fruitM1SliderObj and minDelay ~= fruitM1MinCache then
+			fruitM1MinCache = minDelay
+			pcall(function() fruitM1SliderObj:SetMin(minDelay) end)
+		end
+		local clickDelay = Config.M1FruitDelay or 0
+		if clickDelay < minDelay then clickDelay = minDelay end
+		task.wait(clickDelay)
+		if not Config.M1FruitEnabled then continue end
+		if not Config.FastAttackPlayer and not Config.FastAttackMob then continue end
+		if Config.OneShotEnabled and hasOneShotAccess and ONE_SHOT_LEVELS[State.LockedLevel] then continue end
+		if not fruitChar or not fruitHrp then continue end
+		local hum = fruitChar:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then continue end
+		if not activeFruit then continue end
+		local closestMob = nil
+		local minDistance = Config.AttackRange or 380
+		local MobFolders = { workspace:FindFirstChild("Enemies"), workspace:FindFirstChild("Characters") }
+		for _, Mobs in ipairs(MobFolders) do
+			if not Mobs then continue end
+			if Mobs.Name == "Enemies" and not Config.FastAttackMob then continue end
+			if Mobs.Name == "Characters" and not Config.FastAttackPlayer then cont
+... (158 KB left)
